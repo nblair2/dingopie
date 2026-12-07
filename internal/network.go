@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strconv"
 
-	"github.com/nblair2/go-dnp3/v4/dnp3"
+	"github.com/gopacket/gopacket/layers"
 	"golang.org/x/net/proxy"
 )
 
@@ -112,7 +112,7 @@ func ServerHandleConn(conn net.Conn, read chan<- []byte, write <-chan []byte) er
 }
 
 // SendMessage constructs a DNP3 message from the pairs of headers and data, and sends it on the sendChan.
-func SendMessage(frame *dnp3.Frame, headers, data [][]byte, sendChan chan<- []byte) error {
+func SendMessage(frame *layers.DNP3, headers, data [][]byte, sendChan chan<- []byte) error {
 	if data == nil {
 		data = make([][]byte, len(headers))
 	} else if len(headers) != len(data) {
@@ -179,7 +179,7 @@ func ReceiveAndValidate(recvChan <-chan []byte, expectedHeaders [][]byte) ([][]b
 // response is returned as a slice of byte slices, with each index corresponding to the data for each header in
 // recvHeader.
 func ClientExchange(
-	frame *dnp3.Frame,
+	frame *layers.DNP3,
 	sendHeader, recvHeader, sendData [][]byte,
 	sendChan chan<- []byte,
 	recvChan <-chan []byte,
@@ -199,7 +199,7 @@ func ClientExchange(
 // constructed from sendHeader and sendData, pairs of byte slices representing DNP3 object headers and
 // associated data. If sendData is nil, empty data slices are used.
 func ServerExchange(
-	frame *dnp3.Frame,
+	frame *layers.DNP3,
 	recvHeaders, sendHeader, sendData [][]byte,
 	recvChan <-chan []byte,
 	sendChan chan<- []byte,

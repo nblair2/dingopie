@@ -34,8 +34,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gopacket/gopacket/layers"
 	"github.com/nblair2/dingopie/internal"
-	"github.com/nblair2/go-dnp3/v4/dnp3"
 )
 
 // ErrEchoMismatch indicates the outstation's echoed acknowledgement data did not match what was sent.
@@ -63,7 +63,7 @@ var (
 	ackDisconnect      = [][]byte{internal.DNP3G30V3Q0}
 	sendChan           = make(chan []byte)
 	recvChan           = make(chan []byte)
-	frame              dnp3.Frame
+	frame              layers.DNP3
 	dataSeq            internal.DataSequence
 	rxCipher           cipher.Stream
 )
@@ -141,7 +141,7 @@ func clientSendProcess(out io.Writer, wait time.Duration) error {
 
 	time.Sleep(wait)
 	// Set function code to Direct Operate for sending data client -> server
-	frame.Application.SetFunctionCode(byte(dnp3.DirOperate))
+	frame.Application.Function = layers.DNP3FuncDirectOperate
 
 	sizeBytes, err := internal.InsertPeriodicBytes(
 		dataSeq.SizeBytes,
@@ -188,7 +188,7 @@ func clientSendProcess(out io.Writer, wait time.Duration) error {
 	bar.Finish()
 	time.Sleep(wait)
 	// Set function code back to Read for disconnect
-	frame.Application.SetFunctionCode(byte(dnp3.Read))
+	frame.Application.Function = layers.DNP3FuncRead
 
 	_, err = internal.ClientExchange(&frame, disconnect, ackDisconnect, nil, sendChan, recvChan)
 	if err != nil {

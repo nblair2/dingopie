@@ -4,10 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
-	"slices"
 
 	"github.com/gopacket/gopacket"
-	"github.com/nblair2/go-dnp3/v4/dnp3"
+	"github.com/gopacket/gopacket/layers"
 )
 
 const (
@@ -16,6 +15,10 @@ const (
 )
 
 var (
+	// ErrCRCMismatch indicates a DNP3 link header or user-data block has an invalid CRC.
+	ErrCRCMismatch = errors.New("DNP3 CRC mismatch")
+	// ErrUnsupportedObject indicates an object header is not supported by dingopie.
+	ErrUnsupportedObject = errors.New("unsupported DNP3 object header")
 	// ErrOddHeaderDataPairs indicates MakeDNP3Bytes was called with an odd number of
 	// header/data arguments, which cannot be split into header/data pairs.
 	ErrOddHeaderDataPairs = errors.New("data slices must be in pairs of header and data")
@@ -155,22 +158,6 @@ var (
 	}
 )
 
-var objectNoDataHeaders = [][]byte{
-	DNP3ReadClass1,
-	DNP3ReadClass2,
-	DNP3ReadClass3,
-	DNP3ReadClass0,
-}
-
-var objectHeaders = [][]byte{
-	DNP3G30V4Q0,
-	DNP3G30V3Q0,
-	DNP3G30V1Q0,
-	DNP3G41V2Q0,
-	DNP3G41V1Q0,
-	DNP3G41V3Q0,
-}
-
 var pointSizeMap = map[string]int{
 	string(DNP3ReadClass1): 0,
 	string(DNP3ReadClass2): 0,
@@ -185,52 +172,33 @@ var pointSizeMap = map[string]int{
 }
 
 //nolint:exhaustruct_v5 // Use defaults, many fields set later
-func newDNP3Frame(request bool, src, dst uint16) dnp3.Frame {
-	frame := dnp3.Frame{
-		DataLink: dnp3.DataLink{
+func newDNP3Frame(request bool, src, dst uint16) layers.DNP3 {
+	frame := layers.DNP3{
+		Link: layers.DNP3Link{
 			Source:      src,
 			Destination: dst,
-			Control: dnp3.DataLinkControl{
-				Direction:       request,
-				Primary:         true,
-				FrameCountBit:   false,
-				FrameCountValid: false,
-				FunctionCode:    dnp3.UnconfirmedUserData,
-			},
+			Dir:         request,
+			Primary:     true,
+			Function:    layers.DNP3LinkUnconfirmedData,
 		},
-		Transport: dnp3.Transport{
-			Final: true,
-			First: true,
+		Transport: layers.DNP3Transport{
+			FIN: true,
+			FIR: true,
 			//nolint:gosec // G404: not cryptographically relevant, G115: clamped
-			Sequence: uint8(rand.Intn(63)),
+			Seq: uint8(rand.Intn(63)),
+		},
+		Application: &layers.DNP3Application{
+			Control: layers.DNP3AppControl{
+				FIR: true,
+				FIN: true,
+				//nolint:gosec // G404: not cryptographically relevant, G115: clamped
+				Seq: uint8(rand.Intn(15)),
+			},
+			Function: layers.DNP3FuncRead,
 		},
 	}
-	if request {
-		frame.Application = &dnp3.ApplicationRequest{
-			Control: dnp3.ApplicationControl{
-				First:       true,
-				Final:       true,
-				Confirm:     false,
-				Unsolicited: false,
-				//nolint:gosec // G404: not cryptographically relevant, G115: clamped
-				Sequence: uint8(rand.Intn(15)),
-			},
-			FunctionCode: dnp3.Read,
-		}
-	} else {
-		frame.Application = &dnp3.ApplicationResponse{
-			Control: dnp3.ApplicationControl{
-				First:       true,
-				Final:       true,
-				Confirm:     false,
-				Unsolicited: false,
-				//nolint:gosec // G404: not cryptographically relevant, G115: clamped
-				Sequence: uint8(rand.Intn(15)),
-			},
-			FunctionCode: dnp3.Response,
-			//nolint:exhaustruct_v5 // use all unset IIN
-			InternalIndications: dnp3.ApplicationInternalIndications{},
-		}
+	if !request {
+		frame.Application.Function = layers.DNP3FuncResponse
 	}
 
 	return frame
@@ -238,13 +206,13 @@ func newDNP3Frame(request bool, src, dst uint16) dnp3.Frame {
 
 // NewDNP3RequestFrame creates DNP3 request (master to outstation) frame. Defaults to Data Link Function Code
 // Uncomfirmed User Data, Application Function Code Read.
-func NewDNP3RequestFrame() dnp3.Frame {
+func NewDNP3RequestFrame() layers.DNP3 {
 	return newDNP3Frame(true, dnp3MasterAddress, dnp3OutstationAddress)
 }
 
 // NewDNP3ResponseFrame creates DNP3 response (outstation to master) frame. Defaults to Data Link Function Code
 // Uncomfirmed User Data, Application Function Code Response.
-func NewDNP3ResponseFrame() dnp3.Frame {
+func NewDNP3ResponseFrame() layers.DNP3 {
 	return newDNP3Frame(false, dnp3OutstationAddress, dnp3MasterAddress)
 }
 
@@ -254,43 +222,33 @@ func NewDNP3ResponseFrame() dnp3.Frame {
 func GetObjectDataFromDNP3Bytes(inData []byte) ([][]byte, [][]byte, error) {
 	var headers, data [][]byte
 
-	frame, err := dnp3.NewFrameFromBytes(inData)
+	var frame layers.DNP3
+
+	err := frame.DecodeFromBytes(inData, gopacket.NilDecodeFeedback)
 	if err != nil {
 		return headers, data, fmt.Errorf("error parsing DNP3 frame from bytes: %w", err)
 	}
 
-	app := frame.Application.GetData()
+	if !frame.CRCValid() {
+		return headers, data, ErrCRCMismatch
+	}
 
-ObjectsLoop:
-	for _, obj := range app.Objects {
-		objData, err := obj.SerializeTo()
-		if err != nil {
-			return headers, data, fmt.Errorf("error converting DNP3 object to bytes: %w", err)
+	if frame.Application == nil || !frame.Transport.FIR || !frame.Transport.FIN {
+		return headers, data, ErrIncompleteFrame
+	}
+
+	for _, obj := range frame.Application.Objects {
+		header := []byte{byte(obj.Group), obj.Variation, obj.Qualifier}
+		if _, ok := pointSizeMap[string(header)]; !ok || obj.State != layers.DNP3HeaderDecoded {
+			return headers, data, fmt.Errorf("%w: %v", ErrUnsupportedObject, header)
 		}
 
-		for _, hdr := range objectNoDataHeaders {
-			if slices.Equal(hdr, objData) {
-				headers = append(headers, hdr)
-				data = append(data, nil)
+		headers = append(headers, header)
+		data = append(data, obj.Data)
+	}
 
-				continue ObjectsLoop
-			}
-		}
-
-		for _, hdr := range objectHeaders {
-			if slices.Equal(hdr, objData[:len(hdr)]) {
-				headers = append(headers, hdr)
-				// TODO +2 is a hack to skip start/stop indices
-				data = append(data, objData[len(hdr)+2:])
-
-				continue ObjectsLoop
-			}
-		}
-
-		headers = append(headers, nil)
-		data = append(data, objData)
-
-		return headers, data, fmt.Errorf("unknown DNP3 application object header: %w", dnp3.ErrUnsupportedObject)
+	if len(frame.Application.Unparsed) > 0 {
+		return headers, data, ErrUnsupportedObject
 	}
 
 	return headers, data, nil
@@ -300,85 +258,117 @@ ObjectsLoop:
 // individual frames, returned as a slice of byte slices.
 // This solves the problem of reading from a socket and getting multiple frames at once.
 func SplitDNP3Frames(data []byte) ([][]byte, error) {
-	parsed, leftover, err := dnp3.ParseFrames(data)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing DNP3 frames: %w", err)
-	}
+	var frames [][]byte
 
-	if len(leftover) > 0 {
-		return nil, fmt.Errorf("%w: %d trailing bytes", ErrIncompleteFrame, len(leftover))
-	}
+	for len(data) > 0 {
+		var frame layers.DNP3
 
-	frames := make([][]byte, len(parsed))
-	for i, frame := range parsed {
-		frames[i] = frame.LayerContents()
+		err := frame.DecodeFromBytes(data, gopacket.NilDecodeFeedback)
+		if errors.Is(err, layers.ErrDNP3TooShort) || errors.Is(err, layers.ErrDNP3Truncated) {
+			return nil, fmt.Errorf("%w: %d trailing bytes", ErrIncompleteFrame, len(data))
+		} else if err != nil {
+			return nil, fmt.Errorf("error parsing DNP3 frames: %w", err)
+		}
+
+		if !frame.CRCValid() {
+			return nil, ErrCRCMismatch
+		}
+
+		frames = append(frames, frame.LayerContents())
+		data = frame.LayerPayload()
 	}
 
 	return frames, nil
 }
 
 // MakeDNP3Bytes helps create raw DNP3 frames from a 'base' frame and pairs of object headers and data. The base frame
-// should be a dnp3.frame. Sequence numbers will be incremented. Headers must be byte slices that already exist in
+// should be a layers.DNP3. Sequence numbers will be incremented. Headers must be byte slices that already exist in
 // pointSizeMap. Data slices must have a length that is a multiple of the point size for the corresponding header (as
 // defined in pointSizeMap). Currently, only Qualifier Field 0 (packed without prefix, 1-octet start and stop indices)
 // is supported. Start index is randomly chosen, and stop is calculated based on data length.
-func MakeDNP3Bytes(frame *dnp3.Frame, headerDataPairs ...[]byte) ([]byte, error) {
-	var result []byte
+func MakeDNP3Bytes(frame *layers.DNP3, headerDataPairs ...[]byte) ([]byte, error) {
+	var objects []layers.DNP3ObjectHeader
 
 	if len(headerDataPairs)%2 != 0 {
 		return nil, ErrOddHeaderDataPairs
 	}
 
 	for i := 0; i < len(headerDataPairs); i += 2 {
-		header := headerDataPairs[i]
-		data := headerDataPairs[i+1]
-
-		pointSize, ok := pointSizeMap[string(header)]
-		if !ok {
-			return nil, fmt.Errorf(
-				"unknown object header %v: %w",
-				header,
-				dnp3.ErrUnsupportedObject,
-			)
+		obj, err := newDNP3Object(headerDataPairs[i], headerDataPairs[i+1])
+		if err != nil {
+			return nil, err
 		}
 
-		result = append(result, header...)
-
-		if pointSize != 0 {
-			if header[2] != 0x00 {
-				return nil, ErrUnsupportedQualifier
-			}
-
-			start, end, err := calculateStartEndIndices(data, pointSize)
-			if err != nil {
-				return nil, fmt.Errorf("error calculating start and end indices: %w", err)
-			}
-
-			result = append(result, start, end)
-			result = append(result, data...)
-		} else if len(data) > 0 {
-			return nil, ErrUnexpectedData
-		}
-	}
-
-	appData := dnp3.NewApplicationData()
-
-	err := appData.DecodeFromBytes(result)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing application data from bytes: %w", err)
+		objects = append(objects, obj)
 	}
 
 	incrementDNP3Sequence(frame)
-	frame.Application.SetData(*appData)
+	frame.Application.Objects = objects
+	frame.Application.Unparsed = nil
+
+	appBytes, err := frame.Application.AppendTo(nil)
+	if err != nil {
+		return nil, fmt.Errorf("error encoding DNP3 application: %w", err)
+	}
+
+	// SerializeTo reads UserData, not Application, and replaces the transport octet.
+	frame.UserData = append([]byte{0}, appBytes...)
 
 	buf := gopacket.NewSerializeBuffer()
 
-	err = frame.SerializeTo(buf, gopacket.SerializeOptions{})
+	err = frame.SerializeTo(
+		buf,
+		gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+	)
 	if err != nil {
 		return nil, fmt.Errorf("error converting DNP3 frame to bytes: %w", err)
 	}
 
 	return buf.Bytes(), nil
+}
+
+func newDNP3Object(header, data []byte) (layers.DNP3ObjectHeader, error) {
+	var obj layers.DNP3ObjectHeader
+
+	pointSize, ok := pointSizeMap[string(header)]
+	if !ok {
+		return obj, fmt.Errorf("unknown object header %v: %w", header, ErrUnsupportedObject)
+	}
+
+	obj.Group = layers.DNP3Group(header[0])
+	obj.Variation = header[1]
+	obj.Qualifier = header[2]
+	obj.Range = layers.DNP3RangeCode(header[2])
+
+	if pointSize == 0 {
+		if len(data) > 0 {
+			return obj, ErrUnexpectedData
+		}
+
+		return obj, nil
+	}
+
+	if header[2] != 0x00 {
+		return obj, ErrUnsupportedQualifier
+	}
+
+	start, end, err := calculateStartEndIndices(data, pointSize)
+	if err != nil {
+		return obj, fmt.Errorf("error calculating start and end indices: %w", err)
+	}
+
+	obj.Start, obj.Stop = uint32(start), uint32(end)
+	obj.Objects = make([]layers.DNP3Object, 0, len(data)/pointSize)
+
+	for off := 0; off < len(data); off += pointSize {
+		obj.Objects = append(obj.Objects, layers.DNP3Object{
+			//nolint:gosec // G115: bounded by the 1-octet index range
+			Index: uint32(int(start) + off/pointSize),
+			Data:  data[off : off+pointSize],
+		})
+	}
+
+	return obj, nil
 }
 
 func calculateStartEndIndices(data []byte, pointSize int) (byte, byte, error) {
@@ -408,9 +398,7 @@ func calculateStartEndIndices(data []byte, pointSize int) (byte, byte, error) {
 	return byte(start), byte(end), nil
 }
 
-func incrementDNP3Sequence(frame *dnp3.Frame) {
-	frame.Transport.Sequence = (frame.Transport.Sequence + 1) % 64
-	appControl := frame.Application.GetControl()
-	appControl.Sequence = (appControl.Sequence + 1) % 16
-	frame.Application.SetControl(appControl)
+func incrementDNP3Sequence(frame *layers.DNP3) {
+	frame.Transport.Seq = (frame.Transport.Seq + 1) % 64
+	frame.Application.Control.Seq = (frame.Application.Control.Seq + 1) % 16
 }

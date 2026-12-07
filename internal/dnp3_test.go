@@ -7,16 +7,16 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
 	"github.com/nblair2/dingopie/internal"
-	"github.com/nblair2/go-dnp3/v4/dnp3"
 )
 
 // makeFrame builds a single DNP3 frame from headerDataPairs using a fresh
-// request frame. Test helper — fails the test on construction error.
+// response frame. Test helper — fails the test on construction error.
 func makeFrame(t *testing.T, headerDataPairs ...[]byte) []byte {
 	t.Helper()
 
-	frame := internal.NewDNP3RequestFrame()
+	frame := internal.NewDNP3ResponseFrame()
 
 	bytes, err := internal.MakeDNP3Bytes(&frame, headerDataPairs...)
 	if err != nil {
@@ -56,12 +56,12 @@ func TestSplitDNP3Frames(t *testing.T) {
 		{
 			name:    "bad start bytes returns error",
 			input:   []byte{0x00, 0x00, 0x05, 0xC4, 0x01, 0x00, 0x00, 0x04, 0xE9, 0x21},
-			wantErr: "magic bytes",
+			wantErr: "does not start with",
 		},
 		{
 			name:    "declared length below minimum",
 			input:   []byte{0x05, 0x64, 0x04, 0xC4, 0x01, 0x00, 0x00, 0x04, 0xE9, 0x21},
-			wantErr: "invalid DNP3 length",
+			wantErr: "link length below minimum",
 		},
 		{
 			name:    "declared length runs past buffer end",
@@ -98,7 +98,9 @@ func TestSplitDNP3Frames(t *testing.T) {
 
 			// Each returned slice must itself parse as a valid DNP3 frame.
 			for i, f := range frames {
-				_, parseErr := dnp3.NewFrameFromBytes(f)
+				var decoded layers.DNP3
+
+				parseErr := decoded.DecodeFromBytes(f, gopacket.NilDecodeFeedback)
 				if parseErr != nil {
 					t.Errorf("frame[%d] does not parse: %v", i, parseErr)
 				}
@@ -186,6 +188,41 @@ func TestGetObjectDataFromDNP3Bytes_ParseError(t *testing.T) {
 	}
 }
 
+func TestDNP3RejectsBadCRC(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		offset int
+	}{
+		{"header CRC", 8},
+		{"user-data CRC", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			wire := makeFrame(t, internal.DNP3ReadClass1, nil)
+			offset := tc.offset
+
+			if offset < 0 {
+				offset += len(wire)
+			}
+
+			wire[offset] ^= 1
+
+			_, _, err := internal.GetObjectDataFromDNP3Bytes(wire)
+			if !errors.Is(err, internal.ErrCRCMismatch) {
+				t.Errorf("GetObjectDataFromDNP3Bytes: got %v, want CRC mismatch", err)
+			}
+
+			_, err = internal.SplitDNP3Frames(wire)
+			if !errors.Is(err, internal.ErrCRCMismatch) {
+				t.Errorf("SplitDNP3Frames: got %v, want CRC mismatch", err)
+			}
+		})
+	}
+}
+
 func TestMakeDNP3Bytes_Errors(t *testing.T) {
 	t.Parallel()
 
@@ -207,7 +244,7 @@ func TestMakeDNP3Bytes_Errors(t *testing.T) {
 				{0xFF, 0xFF, 0x00}, nil,
 			},
 			wantErr:      "unknown object header",
-			wantSentinel: dnp3.ErrUnsupportedObject,
+			wantSentinel: internal.ErrUnsupportedObject,
 		},
 		{
 			name: "data length not a multiple of point size",
@@ -337,7 +374,7 @@ func TestMakeDNP3Bytes_RoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			frame := internal.NewDNP3RequestFrame()
+			frame := internal.NewDNP3ResponseFrame()
 
 			encoded, err := internal.MakeDNP3Bytes(&frame, tc.headerPairs...)
 			if err != nil {
@@ -360,74 +397,68 @@ func TestMakeDNP3Bytes_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestSentinelErrors_UpstreamPassthrough verifies that errors originating in the go-dnp3
-// library remain matchable with errors.Is/errors.As after dingopie wraps them with %w.
-func TestSentinelErrors_UpstreamPassthrough(t *testing.T) {
+// TestDNP3DecodeErrors verifies upstream and dingopie errors remain matchable after wrapping.
+func TestDNP3DecodeErrors(t *testing.T) {
 	t.Parallel()
 
-	t.Run("SplitDNP3Frames surfaces dnp3.ErrInvalidLength", func(t *testing.T) {
+	t.Run("SplitDNP3Frames surfaces layers.ErrDNP3BadLength", func(t *testing.T) {
 		t.Parallel()
 
 		// declared length byte (4) is below the minimum allowed.
 		_, err := internal.SplitDNP3Frames(
 			[]byte{0x05, 0x64, 0x04, 0xC4, 0x01, 0x00, 0x00, 0x04, 0xE9, 0x21},
 		)
-		if !errors.Is(err, dnp3.ErrInvalidLength) {
-			t.Errorf("errors.Is(err, dnp3.ErrInvalidLength) = false, err: %v", err)
+		if !errors.Is(err, layers.ErrDNP3BadLength) {
+			t.Errorf("errors.Is(err, layers.ErrDNP3BadLength) = false, err: %v", err)
 		}
 	})
 
-	t.Run("GetObjectDataFromDNP3Bytes surfaces dnp3.ErrInsufficientData", func(t *testing.T) {
+	t.Run("GetObjectDataFromDNP3Bytes surfaces layers.ErrDNP3TooShort", func(t *testing.T) {
 		t.Parallel()
 
 		_, _, err := internal.GetObjectDataFromDNP3Bytes([]byte{0x05, 0x64})
-		if !errors.Is(err, dnp3.ErrInsufficientData) {
-			t.Errorf("errors.Is(err, dnp3.ErrInsufficientData) = false, err: %v", err)
+		if !errors.Is(err, layers.ErrDNP3TooShort) {
+			t.Errorf("errors.Is(err, layers.ErrDNP3TooShort) = false, err: %v", err)
 		}
 	})
 
 	t.Run(
-		"GetObjectDataFromDNP3Bytes surfaces dnp3.ErrUnsupportedObject for unknown headers",
+		"GetObjectDataFromDNP3Bytes surfaces ErrUnsupportedObject for unknown headers",
 		func(t *testing.T) {
 			t.Parallel()
 
-			// Group 1 Variation 2 (Binary Input with status) is decodable by the go-dnp3
-			// library, but is not one of dingopie's recognized object headers.
-			frame := internal.NewDNP3RequestFrame()
-
-			appData := dnp3.NewApplicationData()
-
-			err := appData.DecodeFromBytes([]byte{0x01, 0x02, 0x00, 0x00, 0x00, 0x81})
-			if err != nil {
-				t.Fatalf("appData.DecodeFromBytes: %v", err)
-			}
-
-			frame.Application.SetData(*appData)
+			// Group 1 Variation 2 (Binary Input with status) is decodable by gopacket,
+			// but is not one of dingopie's recognized object headers.
+			frame := internal.NewDNP3ResponseFrame()
+			frame.UserData = []byte{0xC0, 0xC0, 0x81, 0, 0, 0x01, 0x02, 0x00, 0x00, 0x00, 0x81}
 
 			buf := gopacket.NewSerializeBuffer()
 
-			err = frame.SerializeTo(buf, gopacket.SerializeOptions{})
+			err := frame.SerializeTo(
+				buf,
+				gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+			)
 			if err != nil {
 				t.Fatalf("frame.SerializeTo: %v", err)
 			}
 
 			_, _, err = internal.GetObjectDataFromDNP3Bytes(buf.Bytes())
-			if !errors.Is(err, dnp3.ErrUnsupportedObject) {
-				t.Errorf("errors.Is(err, dnp3.ErrUnsupportedObject) = false, err: %v", err)
+			if !errors.Is(err, internal.ErrUnsupportedObject) {
+				t.Errorf("errors.Is(err, internal.ErrUnsupportedObject) = false, err: %v", err)
 			}
 		},
 	)
 
 	t.Run(
-		"MakeDNP3Bytes surfaces dnp3.ErrUnsupportedObject for unknown headers",
+		"MakeDNP3Bytes surfaces ErrUnsupportedObject for unknown headers",
 		func(t *testing.T) {
 			t.Parallel()
 
 			frame := internal.NewDNP3RequestFrame()
 
 			_, err := internal.MakeDNP3Bytes(&frame, []byte{0xFF, 0xFF, 0x00}, nil)
-			if !errors.Is(err, dnp3.ErrUnsupportedObject) {
-				t.Errorf("errors.Is(err, dnp3.ErrUnsupportedObject) = false, err: %v", err)
+			if !errors.Is(err, internal.ErrUnsupportedObject) {
+				t.Errorf("errors.Is(err, internal.ErrUnsupportedObject) = false, err: %v", err)
 			}
 		},
 	)
@@ -466,20 +497,20 @@ func TestNewDNP3RequestFrame(t *testing.T) {
 
 	frame := internal.NewDNP3RequestFrame()
 
-	if frame.DataLink.Source != 1 {
-		t.Errorf("Source = %d, want 1 (master)", frame.DataLink.Source)
+	if frame.Link.Source != 1 {
+		t.Errorf("Source = %d, want 1 (master)", frame.Link.Source)
 	}
 
-	if frame.DataLink.Destination != 1024 {
-		t.Errorf("Destination = %d, want 1024 (outstation)", frame.DataLink.Destination)
+	if frame.Link.Destination != 1024 {
+		t.Errorf("Destination = %d, want 1024 (outstation)", frame.Link.Destination)
 	}
 
-	if !frame.DataLink.Control.Direction {
+	if !frame.Link.Dir {
 		t.Error("Direction should be true for request (master->outstation)")
 	}
 
-	if _, ok := frame.Application.(*dnp3.ApplicationRequest); !ok {
-		t.Errorf("Application is %T, want *dnp3.ApplicationRequest", frame.Application)
+	if frame.Application.Function != layers.DNP3FuncRead {
+		t.Errorf("Application function = %v, want Read", frame.Application.Function)
 	}
 }
 
@@ -488,19 +519,181 @@ func TestNewDNP3ResponseFrame(t *testing.T) {
 
 	frame := internal.NewDNP3ResponseFrame()
 
-	if frame.DataLink.Source != 1024 {
-		t.Errorf("Source = %d, want 1024 (outstation)", frame.DataLink.Source)
+	if frame.Link.Source != 1024 {
+		t.Errorf("Source = %d, want 1024 (outstation)", frame.Link.Source)
 	}
 
-	if frame.DataLink.Destination != 1 {
-		t.Errorf("Destination = %d, want 1 (master)", frame.DataLink.Destination)
+	if frame.Link.Destination != 1 {
+		t.Errorf("Destination = %d, want 1 (master)", frame.Link.Destination)
 	}
 
-	if frame.DataLink.Control.Direction {
+	if frame.Link.Dir {
 		t.Error("Direction should be false for response (outstation->master)")
 	}
 
-	if _, ok := frame.Application.(*dnp3.ApplicationResponse); !ok {
-		t.Errorf("Application is %T, want *dnp3.ApplicationResponse", frame.Application)
+	if frame.Application.Function != layers.DNP3FuncResponse {
+		t.Errorf("Application function = %v, want Response", frame.Application.Function)
+	}
+}
+
+func TestMakeDNP3Bytes_NativeEncoding(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		request  bool
+		function layers.DNP3AppFunc
+		header   []byte
+		data     []byte
+	}{
+		{"class read", true, layers.DNP3FuncRead, internal.DNP3ReadClass1, nil},
+		{
+			"analog flags",
+			false,
+			layers.DNP3FuncResponse,
+			internal.DNP3G30V1Q0,
+			[]byte{1, 2, 3, 4, 5},
+		},
+		{"analog 32", false, layers.DNP3FuncResponse, internal.DNP3G30V3Q0, []byte{1, 2, 3, 4}},
+		{"analog 16", false, layers.DNP3FuncResponse, internal.DNP3G30V4Q0, []byte{1, 2}},
+		{
+			"command 32",
+			true,
+			layers.DNP3FuncDirectOperate,
+			internal.DNP3G41V1Q0,
+			[]byte{1, 2, 3, 4, 0},
+		},
+		{"command 16", true, layers.DNP3FuncDirectOperate, internal.DNP3G41V2Q0, []byte{1, 2, 0}},
+		{
+			"command float bits",
+			true,
+			layers.DNP3FuncDirectOperate,
+			internal.DNP3G41V3Q0,
+			[]byte{0xff, 0xff, 0xff, 0xff, 0},
+		},
+		{
+			"no ack",
+			true,
+			layers.DNP3FuncDirectOperateNR,
+			internal.DNP3G41V1Q0,
+			[]byte{1, 2, 3, 4, 0},
+		},
+		{
+			"unsolicited",
+			false,
+			layers.DNP3FuncUnsolicited,
+			internal.DNP3G30V3Q0,
+			[]byte{1, 2, 3, 4},
+		},
+		{
+			"maximum command",
+			true,
+			layers.DNP3FuncDirectOperate,
+			internal.DNP3G41V1Q0,
+			make([]byte, 240),
+		},
+		{
+			"maximum response",
+			false,
+			layers.DNP3FuncResponse,
+			internal.DNP3G30V3Q0,
+			make([]byte, 240),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			frame := internal.NewDNP3ResponseFrame()
+			if tc.request {
+				frame = internal.NewDNP3RequestFrame()
+			}
+
+			frame.Application.Function = tc.function
+			frame.Transport.Seq = 63
+			frame.Application.Control.Seq = 15
+
+			if !tc.request {
+				frame.Application.IIN = layers.DNP3IINDeviceRestart | layers.DNP3IINParameterError
+			}
+
+			for seq := range uint8(2) {
+				wire, err := internal.MakeDNP3Bytes(&frame, tc.header, tc.data)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var decoded layers.DNP3
+
+				err = decoded.DecodeFromBytes(wire, gopacket.NilDecodeFeedback)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if !decoded.CRCValid() || decoded.LinkIssues != 0 ||
+					len(decoded.LayerPayload()) != 0 {
+					t.Fatalf(
+						"invalid link frame: CRC=%v, issues=%v",
+						decoded.CRCValid(),
+						decoded.LinkIssues,
+					)
+				}
+
+				if decoded.Transport.Seq != seq || decoded.Application.Control.Seq != seq {
+					t.Fatalf(
+						"sequence did not wrap/increment: transport=%v, app=%v",
+						decoded.Transport,
+						decoded.Application.Control,
+					)
+				}
+
+				if decoded.Application.Function != tc.function ||
+					decoded.Application.IIN != frame.Application.IIN {
+					t.Fatalf("application header changed: %v", decoded.Application)
+				}
+
+				headers, data, err := internal.GetObjectDataFromDNP3Bytes(wire)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if diff := cmp.Diff([][]byte{tc.header}, headers); diff != "" {
+					t.Errorf("headers (-want +got):\n%s", diff)
+				}
+
+				if diff := cmp.Diff([][]byte{tc.data}, data); diff != "" {
+					t.Errorf("data (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+}
+
+func TestMakeDNP3Bytes_RejectsInvalidNativeObjects(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		request bool
+		data    []byte
+		wantErr error
+	}{
+		{"read cannot carry values", true, make([]byte, 4), layers.ErrDNP3ObjectSize},
+		{"empty start-stop range", false, nil, layers.ErrDNP3BadRange},
+		{"more than one link frame", false, make([]byte, 244), layers.ErrDNP3UserDataTooLong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			frame := internal.NewDNP3ResponseFrame()
+			if tc.request {
+				frame = internal.NewDNP3RequestFrame()
+			}
+
+			_, err := internal.MakeDNP3Bytes(&frame, internal.DNP3G30V3Q0, tc.data)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }

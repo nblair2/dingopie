@@ -4,6 +4,11 @@ issues:
   max-same-issues: 0
 
 linters:
+  settings:
+    gomoddirectives:
+      # Temporary dependency pin for gopacket/gopacket PR 186.
+      replace-allow-list:
+        - github.com/gopacket/gopacket
   enable:
     - arangolint
     - asasalint

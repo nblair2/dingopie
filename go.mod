@@ -8,7 +8,6 @@ require (
 	github.com/florianl/go-nfqueue/v2 v2.1.0
 	github.com/google/go-cmp v0.7.0
 	github.com/gopacket/gopacket v1.8.1
-	github.com/nblair2/go-dnp3/v4 v4.1.1
 	github.com/schollz/progressbar/v3 v3.19.1
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0
@@ -25,3 +24,6 @@ require (
 	golang.org/x/sync v0.19.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )
+
+// Test https://github.com/gopacket/gopacket/pull/186 at its pinned head.
+replace github.com/gopacket/gopacket => github.com/nblair2/gopacket v0.0.0-20261204235736-a76f58d25344

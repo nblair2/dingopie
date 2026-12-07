@@ -31,8 +31,8 @@ import (
 	"net"
 	"time"
 
+	"github.com/gopacket/gopacket/layers"
 	"github.com/nblair2/dingopie/internal"
-	"github.com/nblair2/go-dnp3/v4/dnp3"
 )
 
 // ErrUnexpectedSizeLength indicates the received size handshake data was not the expected number of bytes.
@@ -57,7 +57,7 @@ var (
 	sendChan           = make(chan []byte, 1)
 	recvChan           = make(chan []byte, 1)
 	dataSeq            internal.DataSequence
-	frame              dnp3.Frame
+	frame              layers.DNP3
 	rxCipher           cipher.Stream
 )
 

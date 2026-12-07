@@ -30,8 +30,8 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/gopacket/gopacket/layers"
 	"github.com/nblair2/dingopie/internal"
-	"github.com/nblair2/go-dnp3/v4/dnp3"
 	"golang.org/x/term"
 )
 
@@ -98,7 +98,7 @@ func connect(stream dnp3Stream, maxDataLen int) error {
 // dnp3Stream implements io.ReadWriteCloser to manage copying data over a net.Conn using our DNP3 scheme.
 type dnp3Stream struct {
 	primary    bool
-	frame      dnp3.Frame
+	frame      layers.DNP3
 	conn       net.Conn
 	txCipher   cipher.Stream
 	rxCipher   cipher.Stream
@@ -112,7 +112,7 @@ type dnp3Stream struct {
 func newClientStream(key string, conn net.Conn) dnp3Stream {
 	frame := internal.NewDNP3RequestFrame()
 	// Use Direct Operate No Ack so we can get mono-directional comms and don't have to deal with ACKs
-	frame.Application.SetFunctionCode(byte(dnp3.DirOperateNoAck))
+	frame.Application.Function = layers.DNP3FuncDirectOperateNR
 	stream := dnp3Stream{
 		primary:    true,
 		frame:      frame,
@@ -132,7 +132,7 @@ func newClientStream(key string, conn net.Conn) dnp3Stream {
 func newServerStream(key string, conn net.Conn) dnp3Stream {
 	frame := internal.NewDNP3ResponseFrame()
 	// Use Unsolicited Response so we can get mono-directional comms and don't have to deal with requests
-	frame.Application.SetFunctionCode(byte(dnp3.UnsolicitedResponse))
+	frame.Application.Function = layers.DNP3FuncUnsolicited
 	stream := dnp3Stream{
 		primary:    false,
 		frame:      frame,

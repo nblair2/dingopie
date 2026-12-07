@@ -40,8 +40,8 @@ import (
 
 	"github.com/florianl/go-nfqueue/v2"
 	"github.com/gopacket/gopacket"
+	"github.com/gopacket/gopacket/layers"
 	"github.com/nblair2/dingopie/internal"
-	"github.com/nblair2/go-dnp3/v4/dnp3"
 	"github.com/schollz/progressbar/v3"
 )
 
@@ -542,36 +542,31 @@ func injectIntoPacket(pkt, covertData, marker []byte) ([]byte, int, error) {
 	}
 
 	// Use partial-decode (ignore error) so frames with unsupported objects (e.g.
-	// G0/V2) can still be modified. The unsupported bytes land in appData.extra
-	// and are preserved so the wire byte-count stays consistent with TCP.
-	frame := dnp3.NewFrame()
+	// G0/V2) can still be modified. UserData preserves all original bytes,
+	// including unsupported objects, so the wire byte-count stays consistent with TCP.
+	var frame layers.DNP3
 
 	_ = frame.DecodeFromBytes(pkt[dnp3Start:frameEnd], gopacket.NilDecodeFeedback)
-	if frame.Application == nil {
+	if frame.Application == nil || frame.Application.Short || !frame.CRCValid() {
 		return pkt, 0, nil
 	}
 
-	available := maxDNP3Length - int(frame.DataLink.Length)
+	available := maxDNP3Length - int(frame.Link.Length)
 	if available <= markerLen {
 		return pkt, 0, nil
 	}
 
 	toSend := min(len(covertData), available-markerLen)
 
-	appData := frame.Application.GetData()
-	// Preserve any existing extra bytes (unsupported objects), then append our
-	// marker so extraction can find it with bytes.Index later.
-	existing := appData.GetExtra()
-	newExtra := make([]byte, 0, len(existing)+markerLen+toSend)
-	newExtra = append(newExtra, existing...)
-	newExtra = append(newExtra, marker...)
-	newExtra = append(newExtra, covertData[:toSend]...)
-	appData.SetExtra(newExtra)
-	frame.Application.SetData(appData)
+	frame.UserData = append(frame.UserData, marker...)
+	frame.UserData = append(frame.UserData, covertData[:toSend]...)
 
 	buf := gopacket.NewSerializeBuffer()
 
-	err = frame.SerializeTo(buf, gopacket.SerializeOptions{})
+	err = frame.SerializeTo(
+		buf,
+		gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+	)
 	if err != nil {
 		return pkt, 0, fmt.Errorf("SerializeTo: %w", err)
 	}
@@ -629,17 +624,15 @@ func extractFromPacket(pkt []byte) (markerType, []byte, []byte, error) {
 		return markerNone, nil, pkt, nil
 	}
 
-	// DecodeFromBytes errors when it hits G0V0 (our marker), but Application is still set
-	frame := dnp3.NewFrame()
+	// Partial application decoding retains unsupported objects and our marker in Unparsed.
+	var frame layers.DNP3
 
 	_ = frame.DecodeFromBytes(pkt[dnp3Start:frameEnd], gopacket.NilDecodeFeedback)
-	if frame.Application == nil {
+	if frame.Application == nil || frame.Application.Short || !frame.CRCValid() {
 		return markerNone, nil, pkt, nil
 	}
 
-	appData := frame.Application.GetData()
-
-	extra := appData.GetExtra()
+	extra := frame.Application.Unparsed
 	if len(extra) < markerLen {
 		return markerNone, nil, pkt, nil
 	}
@@ -653,12 +646,14 @@ func extractFromPacket(pkt []byte) (markerType, []byte, []byte, error) {
 
 	// Rebuild a clean frame: preserve extra bytes that preceded the marker
 	// (legitimate unsupported objects) and strip our marker and covert payload.
-	appData.SetExtra(extra[:markerIdx])
-	frame.Application.SetData(appData)
+	frame.UserData = frame.UserData[:len(frame.UserData)-len(extra)+markerIdx]
 
 	buf := gopacket.NewSerializeBuffer()
 
-	err = frame.SerializeTo(buf, gopacket.SerializeOptions{})
+	err = frame.SerializeTo(
+		buf,
+		gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+	)
 	if err != nil {
 		return markerNone, nil, pkt, fmt.Errorf("SerializeTo: %w", err)
 	}

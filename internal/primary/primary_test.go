@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gopacket/gopacket/layers"
 	"github.com/nblair2/dingopie/internal"
 )
 
@@ -14,6 +15,7 @@ import (
 //nolint:paralleltest // exercises shared package-level frame/sendChan/recvChan state
 func TestClientExchangeAck_EchoMismatch(t *testing.T) {
 	frame = internal.NewDNP3RequestFrame()
+	frame.Application.Function = layers.DNP3FuncDirectOperate
 
 	sent := [][]byte{{0x01, 0x02, 0x03, 0x04, 0x00}}
 	echoed := [][]byte{{0xFF, 0xFF, 0xFF, 0xFF, 0x00}}
