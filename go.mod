@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/coreos/go-iptables v0.8.0
-	github.com/creack/pty v1.1.24
+	github.com/creack/pty v1.1.25
 	github.com/florianl/go-nfqueue/v2 v2.1.0
 	github.com/google/go-cmp v0.7.0
 	github.com/gopacket/gopacket v1.8.1
